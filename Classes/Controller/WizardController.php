@@ -12,11 +12,11 @@ use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\Query\QueryBuilder;
 use TYPO3\CMS\Core\Database\Query\Restriction\DeletedRestriction;
 use TYPO3\CMS\Core\Http\HtmlResponse;
-use TYPO3\CMS\Core\Imaging\Icon;
 use TYPO3\CMS\Core\Imaging\IconFactory;
-use TYPO3\CMS\Core\Imaging\IconRegistry;
 use TYPO3\CMS\Core\Imaging\IconProvider\BitmapIconProvider;
 use TYPO3\CMS\Core\Imaging\IconProvider\SvgIconProvider;
+use TYPO3\CMS\Core\Imaging\IconRegistry;
+use TYPO3\CMS\Core\Imaging\IconSize;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 
 class WizardController extends NewContentElementController
@@ -24,8 +24,6 @@ class WizardController extends NewContentElementController
     protected IconRegistry $iconRegistry;
 
     protected IconFactory $iconFactory;
-
-    protected array $unknownContentTypes = [];
 
     public function handleRequest(ServerRequestInterface $request): ResponseInterface
     {
@@ -49,7 +47,7 @@ class WizardController extends NewContentElementController
         // Get processed and modified wizard items
         $wizardItems = $this->eventDispatcher->dispatch(
             new ModifyNewContentElementWizardItemsEvent(
-                parent::getWizards(),
+                parent::getWizards($request),
                 $this->pageInfo,
                 $this->colPos,
                 $this->sys_language,
@@ -58,34 +56,42 @@ class WizardController extends NewContentElementController
             )
         )->getWizardItems();
 
-        $wizardItems = $this->appendItemsHavingNoWizardConfiguration($wizardItems, 'list_type');
-        $wizardItems = $this->appendItemsHavingNoWizardConfiguration($wizardItems, 'CType');
-        ksort($wizardItems);
-        $wizardItems = $this->keepOnlyListTypeAndCTypeInDefaultValues($wizardItems);
-        $wizardItems = $this->disableWizardsHavingNoResults($wizardItems);
-        $wizardItems = $this->appendRecords($wizardItems);
-        $wizardItems = $this->appendPageTypes($wizardItems);
-        $wizardItems = $this->appendUnknownContentTypes($wizardItems);
-
-        $key = 0;
-        $menuItems = [];
-        foreach ($wizardItems as $wizardKey => $wizardItem) {
-            // An item is either a header or an item rendered with title/description and icon:
-            if (isset($wizardItem['header'])) {
-                $menuItems[] = [
-                    'label' => $wizardItem['header'] ?: '-',
-                    'contentItems' => [],
-                ];
-                $key = count($menuItems) - 1;
-            } else {
-                // Initialize the view variables for the item
-                $viewVariables = [
-                    'wizardInformation' => $wizardItem,
-                    'wizardKey' => $wizardKey,
-                    'icon' => $this->iconFactory->getIcon(($wizardItem['iconIdentifier'] ?? ''), Icon::SIZE_MEDIUM, ($wizardItem['iconOverlay'] ?? ''))->render(),
-                ];
-                $menuItems[$key]['contentItems'][] = $viewVariables;
+        $tabs = $this->groupContentElements($wizardItems);
+        $tabs = $this->appendContentTypesHavingNoWizardItem($tabs);
+        $usedContentTypes = $this->getUsedContentTypes();
+        $knownContentTypes = [];
+        foreach ($tabs as $tabKey => $tab) {
+            foreach ($tab['items'] as $itemKey => $item) {
+                if (isset($item['contentType'])) {
+                    $knownContentTypes[] = $item['contentType'];
+                    $tabs[$tabKey]['items'][$itemKey]['disabled'] = !in_array($item['contentType'], $usedContentTypes, true);
+                }
             }
+        }
+        $tabs['records'] = $this->getRecordsTab();
+        $tabs['pagetypes'] = $this->getPageTypesTab();
+        $unknownContentTypes = array_diff($usedContentTypes, $knownContentTypes);
+        if ($unknownContentTypes !== [] && $this->getBackendUser()->isAdmin()) {
+            $tabs['unknown'] = $this->getUnknownContentTypesTab($unknownContentTypes);
+        }
+
+        $menuItems = [];
+        foreach ($tabs as $tab) {
+            if ($tab['items'] === []) {
+                continue;
+            }
+            $contentItems = [];
+            foreach ($tab['items'] as $itemKey => $item) {
+                $contentItems[] = [
+                    'wizardInformation' => $item,
+                    'wizardKey' => $itemKey,
+                    'icon' => $this->iconFactory->getIcon(($item['iconIdentifier'] ?? ''), IconSize::MEDIUM, ($item['iconOverlay'] ?? ''))->render(),
+                ];
+            }
+            $menuItems[] = [
+                'label' => $tab['label'],
+                'contentItems' => $contentItems,
+            ];
         }
 
         $view = $this->backendViewFactory->create($request);
@@ -97,68 +103,114 @@ class WizardController extends NewContentElementController
         return new HtmlResponse($view->render('Wizard'));
     }
 
-    protected function appendItemsHavingNoWizardConfiguration($wizardItems, $columnName): array
+    /**
+     * The filter wizard is not bound to a column, so column restrictions
+     * of the backend layout must not remove content elements.
+     */
+    protected function removeWizardsByBackendLayoutColPosRestriction(array $wizardGroups, array $pageInfo, ?int $colPos, ServerRequestInterface $request): array
     {
-        foreach ($GLOBALS['TCA']['tt_content']['columns'][$columnName]['config']['items'] ?? [] as $itemConfiguration) {
-            $contentType = $itemConfiguration['value'];
+        return $wizardGroups;
+    }
 
-            if (empty($contentType) || $contentType === '--div--') {
+    /**
+     * Turns the flat list of headers and items into tabs
+     */
+    protected function groupContentElements(array $wizardItems): array
+    {
+        $tabs = [];
+        $tabKey = 'default';
+        foreach ($wizardItems as $key => $wizardItem) {
+            if (isset($wizardItem['header'])) {
+                $tabKey = (string)$key;
+                $tabs[$tabKey] ??= ['label' => $wizardItem['header'] ?: '-', 'items' => []];
                 continue;
             }
 
-            if (!$this->getBackendUser()->checkAuthMode('tt_content', $columnName, $contentType)) {
-                continue;
-            }
-
-            $newDefaultValues = $columnName === 'list_type' ? ['CType' => 'list', 'list_type' => $contentType] : ['CType' => $contentType];
-            $availableDefaultValues = array_map(function ($wizard) {
-                return $wizard['tt_content_defValues'] ?? [];
-            }, $wizardItems);
-            if (in_array($newDefaultValues, $availableDefaultValues)) {
-                continue;
-            }
-
-            $iconIdentifier = $this->createIconIdentifier($itemConfiguration['icon'] ?? '');
-            if ($columnName === 'list_type') {
-                $identifier = 'plugins_' . $contentType;
+            $contentType = $wizardItem['defaultValues']['CType'] ?? $wizardItem['tt_content_defValues']['CType'] ?? null;
+            if (is_string($contentType) && $contentType !== '') {
+                $wizardItem['contentType'] = $contentType;
+                $wizardItem['filter'] = sprintf('table=tt_content CType=%s', $contentType);
             } else {
-                $identifier = ($itemConfiguration['group'] ?? 'default') . '_' . $contentType;
+                $wizardItem['filter'] = 'table=tt_content';
             }
-            $wizardItems[$identifier] = [
-                'title' => $this->getLanguageService()->sL($itemConfiguration['label']),
-                'iconIdentifier' => $iconIdentifier,
-                'tt_content_defValues' => $newDefaultValues
+            $tabs[$tabKey] ??= ['label' => $tabKey, 'items' => []];
+            $tabs[$tabKey]['items'][$key] = $wizardItem;
+        }
+
+        return $tabs;
+    }
+
+    /**
+     * Content types can be removed from the wizard by TSconfig of the page
+     * the wizard is built for, but they may be used elsewhere in the tree.
+     */
+    protected function appendContentTypesHavingNoWizardItem(array $tabs): array
+    {
+        $knownContentTypes = [];
+        foreach ($tabs as $tab) {
+            foreach ($tab['items'] as $item) {
+                if (isset($item['contentType'])) {
+                    $knownContentTypes[] = $item['contentType'];
+                }
+            }
+        }
+
+        $columnConfiguration = $GLOBALS['TCA']['tt_content']['columns']['CType']['config'] ?? [];
+        foreach ($columnConfiguration['items'] ?? [] as $itemConfiguration) {
+            $contentType = (string)($itemConfiguration['value'] ?? '');
+            if ($contentType === '' || $contentType === '--div--' || in_array($contentType, $knownContentTypes, true)) {
+                continue;
+            }
+
+            if (!$this->getBackendUser()->checkAuthMode('tt_content', 'CType', $contentType)) {
+                continue;
+            }
+
+            $tabKey = (string)($itemConfiguration['group'] ?? '') ?: 'default';
+            $tabs[$tabKey] ??= [
+                'label' => $this->getLanguageService()->sL($columnConfiguration['itemGroups'][$tabKey] ?? '') ?: $tabKey,
+                'items' => [],
+            ];
+            $tabs[$tabKey]['items'][$tabKey . '_' . $contentType] = [
+                'title' => $this->getLanguageService()->sL($itemConfiguration['label'] ?? '') ?: $contentType,
+                'iconIdentifier' => $this->createIconIdentifier($itemConfiguration['icon'] ?? ''),
+                'contentType' => $contentType,
+                'filter' => sprintf('table=tt_content CType=%s', $contentType),
             ];
         }
 
-        return $wizardItems;
+        return $tabs;
     }
 
-    protected function appendPageTypes(array $wizardItems): array
+    protected function getPageTypesTab(): array
     {
-        $wizardItems['pagetypes']['header'] = $this->getLanguageService()->sL('LLL:EXT:core/Resources/Private/Language/locallang_tca.xlf:be_groups.pagetypes_select');
+        $items = [];
         $backendUser = $this->getBackendUser();
         $usedPageTypes = $this->getUsedPageTypes();
+        $typeIconClasses = $GLOBALS['TCA']['pages']['ctrl']['typeicon_classes'] ?? [];
         foreach ($GLOBALS['TCA']['pages']['columns']['doktype']['config']['items'] as $no => $pageTypeConfiguration) {
             if ($pageTypeConfiguration['value'] === '--div--') {
                 continue;
             }
             if ($backendUser->isAdmin() || $backendUser->check('pagetypes_select', $pageTypeConfiguration['value'])) {
-                $wizardItems['pagetypes_' . $no] = [
+                $items['pagetypes_' . $no] = [
                     'title' => $this->getLanguageService()->sL($pageTypeConfiguration['label']),
-                    'iconIdentifier' => $GLOBALS['TCA']['pages']['ctrl']['typeicon_classes'][$pageTypeConfiguration['value']],
+                    'iconIdentifier' => $typeIconClasses[$pageTypeConfiguration['value']] ?? $typeIconClasses['default'] ?? '',
                     'filter' => sprintf('table=pages doktype=%d', $pageTypeConfiguration['value']),
                     'disabled' => !in_array($pageTypeConfiguration['value'], $usedPageTypes)
                 ];
             }
         }
 
-        return $wizardItems;
+        return [
+            'label' => $this->getLanguageService()->sL('LLL:EXT:core/Resources/Private/Language/locallang_tca.xlf:be_groups.pagetypes_select'),
+            'items' => $items,
+        ];
     }
 
-    protected function appendRecords(array $wizardItems): array
+    protected function getRecordsTab(): array
     {
-        $wizardItems['records']['header'] = $this->getLanguageService()->sL('LLL:EXT:pagetreefilter/Resources/Private/Language/locallang.xlf:wizard_tab_records');
+        $items = [];
         $backendUser = $this->getBackendUser();
         foreach($GLOBALS['TCA'] as $tableName => $tableConfiguration) {
             if (($tableConfiguration['ctrl']['hideTable'] ?? false) === false &&
@@ -170,16 +222,38 @@ class WizardController extends NewContentElementController
                     )
                 )
             ) {
-                $wizardItems['records_' . $tableName] = [
-                    'title' => $this->getLanguageService()->sL($tableConfiguration['ctrl']['title']),
-                    'iconIdentifier' => $this->iconFactory->mapRecordTypeToIconIdentifier($tableName, []),
+                $items['records_' . $tableName] = [
+                    'title' => $this->getLanguageService()->sL($tableConfiguration['ctrl']['title'] ?? '') ?: $tableName,
+                    'iconIdentifier' => $this->iconFactory->mapRecordTypeToIconIdentifier($tableName, [], $this->tcaSchemaFactory->get($tableName)),
                     'filter' => sprintf('table=%s', $tableName),
                     'disabled' => $this->areRecordsInTable($tableName) ? false : true
                 ];
             }
         }
 
-        return $wizardItems;
+        return [
+            'label' => $this->getLanguageService()->sL('LLL:EXT:pagetreefilter/Resources/Private/Language/locallang.xlf:wizard_tab_records'),
+            'items' => $items,
+        ];
+    }
+
+    protected function getUnknownContentTypesTab(array $unknownContentTypes): array
+    {
+        $items = [];
+        foreach ($unknownContentTypes as $unknownContentType) {
+            $items['unknown_' . $unknownContentType] = [
+                'title' => $unknownContentType,
+                'iconIdentifier' => 'default-not-found',
+                'filter' => sprintf('table=tt_content CType=%s', $unknownContentType),
+                'disabled' => false
+            ];
+        }
+
+        // The template renders a translated label for "unknown"
+        return [
+            'label' => 'unknown',
+            'items' => $items,
+        ];
     }
 
     protected function getUsedPageTypes(): array
@@ -197,89 +271,22 @@ class WizardController extends NewContentElementController
         return $pageTypes;
     }
 
-    protected function keepOnlyListTypeAndCTypeInDefaultValues(array $wizardItems): array
-    {
-        foreach($wizardItems as $index => $wizard) {
-            if (!is_array($wizard['tt_content_defValues'] ?? false)) {
-                continue;
-            }
-            foreach($wizard['tt_content_defValues'] as $columnName => $defaultValue) {
-                if (!in_array($columnName, ['CType', 'list_type'])) {
-                    unset($wizardItems[$index]['tt_content_defValues'][$columnName]);
-                }
-            }
-        }
-
-        return $wizardItems;
-    }
-
-    protected function disableWizardsHavingNoResults(array $wizardItems): array
+    /**
+     * @return string[]
+     */
+    protected function getUsedContentTypes(): array
     {
         /** @var QueryBuilder $queryBuilder */
         $queryBuilder = GeneralUtility::makeInstance(ConnectionPool::class)->getQueryBuilderForTable('tt_content');
         $queryBuilder->getRestrictions()->removeAll()->add(GeneralUtility::makeInstance(DeletedRestriction::class));
-        $rows = $queryBuilder
-            ->select('CType', 'list_type')
+        $contentTypes = $queryBuilder
+            ->select('CType')
             ->from('tt_content')
-            ->groupBy('CType', 'list_type')
+            ->groupBy('CType')
             ->executeQuery()
-            ->fetchAllAssociative();
+            ->fetchFirstColumn();
 
-        $generalPluginEnabled = false;
-        $contentTypes = [];
-        foreach ($rows as $row) {
-            if ($row['CType'] !== 'list') {
-                unset($row['list_type']);
-                $contentTypes[$row['CType']] = $row;
-            } else {
-                $contentTypes[$row['CType'] . $row['list_type']] = $row;
-                $generalPluginEnabled = true;
-            }
-        }
-
-        foreach ($wizardItems as $no => $wizard) {
-            if (!isset($wizard['tt_content_defValues'])) {
-                continue;
-            }
-
-            if ($wizard['tt_content_defValues']['CType'] !== 'list') {
-                unset($wizard['tt_content_defValues']['list_type']);
-            }
-
-            if ($wizard['tt_content_defValues'] === ['CType' => 'list']) {
-                $wizard[$no]['disabled'] = $generalPluginEnabled;
-            } else {
-                $keyFound = array_search($wizard['tt_content_defValues'], $contentTypes);
-                $wizardItems[$no]['disabled'] = is_bool($keyFound);
-                unset($contentTypes[$keyFound]);
-            }
-        }
-
-        $this->unknownContentTypes = $contentTypes;
-
-        return $wizardItems;
-    }
-
-    protected function appendUnknownContentTypes(array $wizardItems): array
-    {
-        if ($this->unknownContentTypes !== [] && $this->getBackendUser()->isAdmin()) {
-            $wizardItems['unknown']['header'] = 'unknown';
-            foreach ($this->unknownContentTypes as $no => $unknownContentType) {
-                $filterParts = [];
-                foreach ($unknownContentType as $fieldName => $fieldValue) {
-                    $filterParts[] = sprintf('%s=%s', $fieldName, $fieldValue);
-                }
-
-                $wizardItems['unknown_unknown' . $no] = [
-                    'title' => $unknownContentType['list_type'] ?? $unknownContentType['CType'],
-                    'iconIdentifier' => 'default-not-found',
-                    'filter' => sprintf('table=tt_content %s', implode(' ', $filterParts)),
-                    'disabled' => false
-                ];
-            }
-        }
-
-        return $wizardItems;
+        return array_map('strval', $contentTypes);
     }
 
     protected function areRecordsInTable($tableName): bool

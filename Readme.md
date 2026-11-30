@@ -8,11 +8,11 @@ It adds a wizard like the new content element wizard that helps finding content 
 
 ### Highlight pages with image elements
 
-![Example](https://raw.githubusercontent.com/christophlehmann/pagetreefilter/master/Documentation/Images/filter-example.png)
+![Example](https://raw.githubusercontent.com/christophlehmann/pagetreefilter/main/Documentation/Images/filter-example.png)
 
 ### The filter wizard
 
-![The Wizard](https://raw.githubusercontent.com/christophlehmann/pagetreefilter/master/Documentation/Images/filter-wizard.png)
+![The Wizard](https://raw.githubusercontent.com/christophlehmann/pagetreefilter/main/Documentation/Images/filter-wizard.png)
 
 ## Example filters
 
