@@ -3,3 +3,4 @@
 /composer.lock
 /Build/testing-docker/.env
 /var/
+.idea
