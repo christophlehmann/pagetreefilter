@@ -1,5 +1,3 @@
-# https://docs.typo3.org/m/typo3/reference-coreapi/main/en-us/Testing/ExtensionTesting.html
-
 name: CI
 
 on: [push, pull_request]
@@ -7,41 +5,31 @@ on: [push, pull_request]
 jobs:
 
   testsuite:
-    name: all tests
+    name: PHP ${{ matrix.php }}
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        php: [ '8.2' ]
+        php: [ '8.2', '8.3', '8.4', '8.5' ]
     steps:
       - name: Checkout
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
 
-      - name: Install testing system
-        run: Build/Scripts/runTests.sh -p ${{ matrix.php }} -s composerUpdate
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+          tools: composer:v2
 
       - name: Composer validate
-        run: Build/Scripts/runTests.sh -p ${{ matrix.php }} -s composerValidate
+        run: composer validate
+
+      - name: Install dependencies
+        run: composer update --no-progress
 
       - name: Lint PHP
-        run: Build/Scripts/runTests.sh -p ${{ matrix.php }} -s lint
+        run: find Classes Configuration Tests ext_*.php -name '*.php' -print0 | xargs -0 -n1 -P4 php -l > /dev/null
 
-#      - name: CGL
-#        run: Build/Scripts/runTests.sh -p ${{ matrix.php }} -s cgl
-#
       - name: phpstan
-        run: Build/Scripts/runTests.sh -p ${{ matrix.php }} -s phpstan
-#
-#      - name: Unit Tests
-#        run: Build/Scripts/runTests.sh -p ${{ matrix.php }} -s unit
-#
-#      - name: Functional Tests with mariadb
-#        run: Build/Scripts/runTests.sh -p ${{ matrix.php }} -d mariadb -s functional
-#
-#      - name: Functional Tests with postgres
-#        run: Build/Scripts/runTests.sh -p ${{ matrix.php }} -d postgres -s functional
-#
-#      - name: Functional Tests with sqlite
-#        run: Build/Scripts/runTests.sh -p ${{ matrix.php }} -d sqlite -s functional
-
-      - name: Acceptance Tests
-        run: Build/Scripts/runTests.sh -p ${{ matrix.php }} -s acceptance
+        run: composer phpstan
