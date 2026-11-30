@@ -159,7 +159,6 @@ class PageTreeFilter
             const identifier = tab.getAttribute('aria-controls');
             const visibleItemsInTab = modal.querySelectorAll('#' + identifier + ' .pagetreefilter-wizard-item:not(.hide)');
             if (visibleItemsInTab.length === 0) {
-                console.log('hide tab', tab);
                 tab.parentNode.classList.add('hide');
             }
         });
